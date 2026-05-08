@@ -22,8 +22,8 @@ import (
 )
 
 const (
-	tracerName = "github.com/exaring/otelpgx"
-	meterName  = "github.com/exaring/otelpgx"
+	tracerName = "github.com/cuefold/otelpgx"
+	meterName  = "github.com/cuefold/otelpgx"
 )
 
 const (
@@ -56,6 +56,7 @@ const (
 )
 
 type startTimeCtxKey struct{}
+type metricAttrsCtxKey struct{}
 
 var _ pgxpool.AcquireTracer = (*Tracer)(nil)
 
@@ -186,6 +187,71 @@ func (t *Tracer) createAttributeSets() {
 	}
 }
 
+func (t *Tracer) contextWithMetricAttrs(
+	ctx context.Context,
+	pgxOperation string,
+	attrs ...attribute.KeyValue,
+) context.Context {
+	metricAttrs := make([]attribute.KeyValue, 0, len(t.meterAttrs)+1+len(attrs))
+	metricAttrs = append(metricAttrs, t.meterAttrs...)
+	metricAttrs = append(metricAttrs, PGXOperationTypeKey.String(pgxOperation))
+	metricAttrs = append(metricAttrs, attrs...)
+
+	return context.WithValue(ctx, metricAttrsCtxKey{}, attribute.NewSet(metricAttrs...))
+}
+
+func (t *Tracer) metricAttrSetFromContext(ctx context.Context, pgxOperation string) attribute.Set {
+	if set, ok := ctx.Value(metricAttrsCtxKey{}).(attribute.Set); ok {
+		return set
+	}
+
+	return t.metricAttrs[pgxOperation]
+}
+
+func queryMetricAttrs(sql string) []attribute.KeyValue {
+	summary := summarizeSQL(sql)
+	if summary.operation == "" {
+		return nil
+	}
+
+	attrs := []attribute.KeyValue{
+		semconv.DBOperationName(summary.operation),
+	}
+
+	if querySummary := summary.summary(); querySummary != "" {
+		attrs = append(attrs, semconv.DBQuerySummary(querySummary))
+	}
+	if summary.table != "" {
+		attrs = append(attrs, semconv.DBCollectionName(summary.table))
+	}
+
+	return attrs
+}
+
+func querySpanAttrs(sql string) []attribute.KeyValue {
+	summary := summarizeSQL(sql)
+	if summary.operation == "" {
+		return nil
+	}
+
+	attrs := []attribute.KeyValue{
+		semconv.DBOperationName(summary.operation),
+		attribute.String("db.operation", summary.operation),
+	}
+	if querySummary := summary.summary(); querySummary != "" {
+		attrs = append(attrs, semconv.DBQuerySummary(querySummary))
+	}
+	if summary.table != "" {
+		attrs = append(
+			attrs,
+			semconv.DBCollectionName(summary.table),
+			attribute.String("db.sql.table", summary.table),
+		)
+	}
+
+	return attrs
+}
+
 // recordSpanError handles all error handling to be applied on the provided span.
 // The provided error must be non-nil and not a sql.ErrNoRows error.
 // Otherwise, recordSpanError will be a no-op.
@@ -206,7 +272,7 @@ func recordSpanError(span trace.Span, err error) {
 func (t *Tracer) incrementOperationErrorCount(ctx context.Context, err error, pgxOperation string) {
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		t.operationErrors.Add(ctx, 1, metric.WithAttributeSet(
-			t.metricAttrs[pgxOperation],
+			t.metricAttrSetFromContext(ctx, pgxOperation),
 		))
 	}
 }
@@ -214,7 +280,11 @@ func (t *Tracer) incrementOperationErrorCount(ctx context.Context, err error, pg
 // recordOperationDuration will compute and record the time since the start of an operation.
 func (t *Tracer) recordOperationDuration(ctx context.Context, pgxOperation string) {
 	if startTime, ok := ctx.Value(startTimeCtxKey{}).(time.Time); ok {
-		t.operationDuration.RecordSet(ctx, time.Since(startTime).Seconds(), t.metricAttrs[pgxOperation])
+		t.operationDuration.RecordSet(
+			ctx,
+			time.Since(startTime).Seconds(),
+			t.metricAttrSetFromContext(ctx, pgxOperation),
+		)
 	}
 }
 
@@ -237,6 +307,7 @@ func connectionAttributesFromConfig(config *pgx.ConnConfig) []attribute.KeyValue
 // The returned context is used for the rest of the call and will be passed to TraceQueryEnd.
 func (t *Tracer) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
 	ctx = context.WithValue(ctx, startTimeCtxKey{}, time.Now())
+	ctx = t.contextWithMetricAttrs(ctx, pgxOperationQuery, queryMetricAttrs(data.SQL)...)
 
 	if !trace.SpanFromContext(ctx).IsRecording() {
 		return ctx
@@ -260,12 +331,14 @@ func (t *Tracer) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.T
 	if t.logSQLStatement {
 		attrs = append(attrs,
 			semconv.DBQueryText(data.SQL),
-			semconv.DBOperationName(t.spanNameCtxFunc(ctx, data.SQL)),
 		)
+		attrs = append(attrs, querySpanAttrs(data.SQL)...)
 
 		if t.includeParams {
 			attrs = append(attrs, makeParamsAttribute(data.Args))
 		}
+	} else {
+		attrs = append(attrs, querySpanAttrs(data.SQL)...)
 	}
 
 	opts = append(opts,
@@ -311,6 +384,14 @@ func (t *Tracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQ
 // TraceCopyFromEnd.
 func (t *Tracer) TraceCopyFromStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceCopyFromStartData) context.Context {
 	ctx = context.WithValue(ctx, startTimeCtxKey{}, time.Now())
+	tableName := data.TableName.Sanitize()
+	ctx = t.contextWithMetricAttrs(
+		ctx,
+		pgxOperationCopy,
+		semconv.DBOperationName("COPY"),
+		semconv.DBQuerySummary("COPY "+tableName),
+		semconv.DBCollectionName(tableName),
+	)
 
 	if !trace.SpanFromContext(ctx).IsRecording() {
 		return ctx
@@ -326,7 +407,14 @@ func (t *Tracer) TraceCopyFromStart(ctx context.Context, conn *pgx.Conn, data pg
 	attrs := (*attrsP)[:0]
 
 	attrs = append(attrs, t.tracerAttrs...)
-	attrs = append(attrs, semconv.DBCollectionName(data.TableName.Sanitize()))
+	attrs = append(
+		attrs,
+		semconv.DBOperationName("COPY"),
+		semconv.DBQuerySummary("COPY "+tableName),
+		semconv.DBCollectionName(tableName),
+		attribute.String("db.operation", "COPY"),
+		attribute.String("db.sql.table", tableName),
+	)
 
 	if t.logConnectionDetails && conn != nil {
 		attrs = append(attrs, connectionAttributesFromConfig(conn.Config())...)
@@ -337,7 +425,7 @@ func (t *Tracer) TraceCopyFromStart(ctx context.Context, conn *pgx.Conn, data pg
 		trace.WithAttributes(attrs...),
 	)
 
-	ctx, _ = t.tracer.Start(ctx, "copy_from "+data.TableName.Sanitize(), opts...)
+	ctx, _ = t.tracer.Start(ctx, "copy_from "+tableName, opts...)
 
 	return ctx
 }
@@ -365,6 +453,12 @@ func (t *Tracer) TraceCopyFromEnd(ctx context.Context, _ *pgx.Conn, data pgx.Tra
 // TraceBatchQuery and TraceBatchEnd.
 func (t *Tracer) TraceBatchStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceBatchStartData) context.Context {
 	ctx = context.WithValue(ctx, startTimeCtxKey{}, time.Now())
+	ctx = t.contextWithMetricAttrs(
+		ctx,
+		pgxOperationBatch,
+		semconv.DBOperationName("BATCH"),
+		semconv.DBQuerySummary("BATCH"),
+	)
 
 	if !trace.SpanFromContext(ctx).IsRecording() {
 		return ctx
@@ -427,12 +521,14 @@ func (t *Tracer) TraceBatchQuery(ctx context.Context, conn *pgx.Conn, data pgx.T
 	if t.logSQLStatement {
 		attrs = append(attrs,
 			semconv.DBQueryText(data.SQL),
-			semconv.DBOperationName(t.spanNameCtxFunc(ctx, data.SQL)),
 		)
+		attrs = append(attrs, querySpanAttrs(data.SQL)...)
 
 		if t.includeParams {
 			attrs = append(attrs, makeParamsAttribute(data.Args))
 		}
+	} else {
+		attrs = append(attrs, querySpanAttrs(data.SQL)...)
 	}
 
 	opts = append(opts,
@@ -478,6 +574,7 @@ func (t *Tracer) TraceBatchEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceB
 // passed to TraceConnectEnd.
 func (t *Tracer) TraceConnectStart(ctx context.Context, data pgx.TraceConnectStartData) context.Context {
 	ctx = context.WithValue(ctx, startTimeCtxKey{}, time.Now())
+	ctx = t.contextWithMetricAttrs(ctx, pgxOperationConnect, semconv.DBOperationName("CONNECT"))
 
 	if !trace.SpanFromContext(ctx).IsRecording() {
 		return ctx
@@ -493,6 +590,7 @@ func (t *Tracer) TraceConnectStart(ctx context.Context, data pgx.TraceConnectSta
 	attrs := (*attrsP)[:0]
 
 	attrs = append(attrs, t.tracerAttrs...)
+	attrs = append(attrs, semconv.DBOperationName("CONNECT"))
 
 	if t.logConnectionDetails && data.ConnConfig != nil {
 		attrs = append(attrs, connectionAttributesFromConfig(data.ConnConfig)...)
@@ -527,6 +625,7 @@ func (t *Tracer) TraceConnectEnd(ctx context.Context, data pgx.TraceConnectEndDa
 // TracePrepareEnd.
 func (t *Tracer) TracePrepareStart(ctx context.Context, conn *pgx.Conn, data pgx.TracePrepareStartData) context.Context {
 	ctx = context.WithValue(ctx, startTimeCtxKey{}, time.Now())
+	ctx = t.contextWithMetricAttrs(ctx, pgxOperationPrepare, semconv.DBOperationName("PREPARE"))
 
 	if !trace.SpanFromContext(ctx).IsRecording() {
 		return ctx
@@ -551,7 +650,8 @@ func (t *Tracer) TracePrepareStart(ctx context.Context, conn *pgx.Conn, data pgx
 		attrs = append(attrs, connectionAttributesFromConfig(conn.Config())...)
 	}
 
-	attrs = append(attrs, semconv.DBOperationName(t.spanNameCtxFunc(ctx, data.SQL)))
+	attrs = append(attrs, semconv.DBOperationName("PREPARE"))
+	attrs = append(attrs, querySpanAttrs(data.SQL)...)
 
 	if t.logSQLStatement {
 		attrs = append(attrs, semconv.DBQueryText(data.SQL))
@@ -593,6 +693,7 @@ func (t *Tracer) TracePrepareEnd(ctx context.Context, _ *pgx.Conn, data pgx.Trac
 // The returned context is used for the rest of the call and will be passed to the TraceAcquireEnd.
 func (t *Tracer) TraceAcquireStart(ctx context.Context, pool *pgxpool.Pool, data pgxpool.TraceAcquireStartData) context.Context {
 	ctx = context.WithValue(ctx, startTimeCtxKey{}, time.Now())
+	ctx = t.contextWithMetricAttrs(ctx, pgxOperationAcquire, semconv.DBOperationName("ACQUIRE"))
 
 	if !trace.SpanFromContext(ctx).IsRecording() {
 		return ctx
@@ -608,6 +709,7 @@ func (t *Tracer) TraceAcquireStart(ctx context.Context, pool *pgxpool.Pool, data
 	attrs := (*attrsP)[:0]
 
 	attrs = append(attrs, t.tracerAttrs...)
+	attrs = append(attrs, semconv.DBOperationName("ACQUIRE"))
 
 	if t.logConnectionDetails && pool != nil && pool.Config() != nil && pool.Config().ConnConfig != nil {
 		attrs = append(attrs, connectionAttributesFromConfig(pool.Config().ConnConfig)...)

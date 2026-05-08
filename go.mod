@@ -1,4 +1,4 @@
-module github.com/exaring/otelpgx
+module github.com/cuefold/otelpgx
 
 go 1.25.0
 
