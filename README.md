@@ -1,4 +1,4 @@
-[![Go Reference](https://pkg.go.dev/badge/github.com/cuefold/otelpgx.svg)](https://pkg.go.dev/github.com/cuefold/otelpgx)
+[![Go Reference](https://pkg.go.dev/badge/github.com/zarianec/otelpgx.svg)](https://pkg.go.dev/github.com/zarianec/otelpgx)
 
 # otelpgx
 
@@ -21,7 +21,7 @@ go get github.com/jackc/pgx/v5
 Install the library:
 
 ```go
-go get github.com/cuefold/otelpgx
+go get github.com/zarianec/otelpgx
 ```
 
 Create the tracer as part of your connection:

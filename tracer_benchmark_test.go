@@ -8,8 +8,8 @@ import (
 	"os"
 	"testing"
 
-	"github.com/cuefold/otelpgx"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/zarianec/otelpgx"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )

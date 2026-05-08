@@ -22,8 +22,8 @@ import (
 )
 
 const (
-	tracerName = "github.com/cuefold/otelpgx"
-	meterName  = "github.com/cuefold/otelpgx"
+	tracerName = "github.com/zarianec/otelpgx"
+	meterName  = "github.com/zarianec/otelpgx"
 )
 
 const (
